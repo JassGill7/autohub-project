@@ -1,0 +1,58 @@
+# Environment variables and local configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.local
+*.local.*
+application-local.properties
+application-local.yml
+application-local.yaml
+.my.cnf
+
+# Credentials, keys, and certificates
+secrets/
+credentials/
+*credentials*.json
+*service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local database files and backups (keep source SQL scripts)
+database/*.cnf
+database/*.local.*
+database/*-local.*
+database/*credentials*
+database/local/
+database/backups/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.bak
+*.sql.gz
+
+# Java / Maven
+**/target/
+backend/apache-maven-*/
+backend/dependency-reduced-pom.xml
+
+# Node / frontend build output
+**/node_modules/
+frontend/dist/
+frontend/coverage/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+
+# IDE and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
