@@ -196,4 +196,141 @@ describe('AutoHub UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
     expect(await screen.findByLabelText('Current password')).toBeInTheDocument();
   });
+
+  it('paginates browse results and displays filter errors', async () => {
+    api.mockImplementation(path => {
+      if (path === '/catalog') return Promise.resolve({
+        makes: [{ id: 1, name: 'Maruti Suzuki' }, { id: 2, name: 'Hyundai' }],
+        models: [
+          { id: 1, name: 'Swift', make_id: 1 },
+          { id: 5, name: 'Creta', make_id: 2 }
+        ]
+      });
+      if (path.includes('minPrice=2000')) return Promise.reject(new Error('Minimum price cannot exceed maximum price'));
+      if (path.includes('page=2')) return Promise.resolve({
+        items: [{ configuration_id: 13, make_name: 'Hyundai', model_name: 'Creta', year: 2023, fuel: 'PETROL', transmission: 'AUTOMATIC', color: 'White', car_count: 1, dealership_count: 1, min_price: 1400000 }],
+        total: 15
+      });
+      return Promise.resolve({
+        items: [{ configuration_id: 1, make_name: 'Maruti Suzuki', model_name: 'Swift', year: 2022, fuel: 'PETROL', transmission: 'MANUAL', color: 'Red', car_count: 2, dealership_count: 1, min_price: 600000 }],
+        total: 15
+      });
+    });
+
+    render(<App />);
+    expect(await screen.findByText('Page 1 of 2')).toBeInTheDocument();
+    expect(screen.getByText('1 dealership')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Make'), { target: { value: '1' } });
+    const modelOptions = Array.from(screen.getByLabelText('Model').querySelectorAll('option')).map(o => o.textContent);
+    expect(modelOptions).toEqual(['All models', 'Swift']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('Page 2 of 2')).toBeInTheDocument();
+    expect(await screen.findByText('Creta')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText('Min price'), { target: { value: '2000' } });
+    expect(await screen.findByText('Minimum price cannot exceed maximum price')).toBeInTheDocument();
+  });
+
+  it('shows customer reservation dealership details and accurate counts', async () => {
+    api.mockImplementation(path => {
+      if (path === '/my/enquiries') return Promise.resolve([
+        { id: 1, status: 'ACCEPTED', eligibility_status: 'ACTIVE', make_name: 'Tata', model_name: 'Nexon', year: 2024, dealership_name: 'Capital Drive', dealership_phone: '9811004004', dealership_email: 'info@capitaldrive.in' }
+      ]);
+      if (path === '/my/reservations') return Promise.resolve([
+        { id: 3, status: 'ACTIVE', make_name: 'Tata', model_name: 'Nexon', year: 2024, dealership_name: 'Capital Drive', dealership_phone: '9811004004', dealership_email: 'info@capitaldrive.in', expires_at: '2026-12-19 10:00:00' }
+      ]);
+      return Promise.resolve([]);
+    });
+
+    render(<NotificationProvider><CustomerPage user={{ role: 'CUSTOMER' }} /></NotificationProvider>);
+    await screen.findByText('Capital Drive');
+    const metricValues = screen.getAllByRole('article').map(card => card.textContent);
+    expect(metricValues[0]).toContain('1');
+    expect(metricValues[1]).toContain('0');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reservations' }));
+    expect(await screen.findByText('Capital Drive')).toBeInTheDocument();
+    expect(screen.queryByText('Awaiting an update')).not.toBeInTheDocument();
+  });
+
+  it('lets customer view offers, accept one at a time, and cancel acceptance', async () => {
+    let accepted = false;
+    api.mockImplementation((path, options) => {
+      if (path === '/catalog') return Promise.resolve({});
+      if (path === '/sell-requests') return Promise.resolve([
+        { id: 10, make_name: 'Hyundai', model_name: 'Creta', reg_number: 'PB10AB1234', asking_price: 1180000, status: 'OPEN', offer_count: 2, pending_offer_count: accepted ? 1 : 2, has_accepted_offer: accepted ? 1 : 0 },
+        { id: 11, make_name: 'Maruti Suzuki', model_name: 'Swift', reg_number: 'PB10CD5678', asking_price: 520000, status: 'OPEN', offer_count: 0, pending_offer_count: 0, has_accepted_offer: 0 }
+      ]);
+      if (path === '/sell-requests/11/offers') return Promise.resolve([]);
+      if (path === '/sell-requests/10/offers') return Promise.resolve([
+        { id: 101, dealership_name: 'Apex Motors', dealership_city: 'Chandigarh', amount: 1130000, listing_price: 1240000, status: accepted ? 'ACCEPTED' : 'PENDING', request_status: 'OPEN', dealership_phone: accepted ? '9815001001' : null, dealership_email: accepted ? 'contact@apexmotors.in' : null },
+        { id: 102, dealership_name: 'Metro Wheels', dealership_city: 'Mohali', amount: 1150000, listing_price: 1255000, status: 'PENDING', request_status: 'OPEN' }
+      ]);
+      if (path === '/offers/101/accept' && options?.method === 'POST') {
+        accepted = true;
+        return Promise.resolve({ ok: true });
+      }
+      if (path === '/offers/101/cancel-acceptance' && options?.method === 'POST') {
+        accepted = false;
+        return Promise.resolve({ ok: true });
+      }
+      return Promise.resolve([]);
+    });
+
+    render(<NotificationProvider><CustomerPage user={{ role: 'CUSTOMER' }} /></NotificationProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Sell your car' }));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'View offers (0)' }));
+    expect(await screen.findByText('No dealership offers have been submitted for this request yet.')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'View offers (2)' }));
+    expect(await screen.findAllByRole('button', { name: 'Accept offer' })).toHaveLength(2);
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept offer' })[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+
+    await waitFor(() => expect(api).toHaveBeenCalledWith('/offers/101/accept', { method: 'POST' }));
+    expect(await screen.findByText('Another offer awaiting confirmation')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cancel acceptance' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel acceptance' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(api).toHaveBeenCalledWith('/offers/101/cancel-acceptance', { method: 'POST' }));
+  });
+
+  it('notifies dealer of accepted offers and supports submitting and confirming offers', async () => {
+    api.mockImplementation((path, options) => {
+      if (path === '/catalog') return Promise.resolve({});
+      if (path === '/sell-requests') return Promise.resolve([
+        { id: 1, make_name: 'Hyundai', model_name: 'Creta', year: 2021, mileage: 34000, fuel: 'PETROL', transmission: 'AUTOMATIC', color: 'White', reg_number: 'CH01SR2001', asking_price: 1180000, status: 'OPEN', my_offer_id: null }
+      ]);
+      if (path === '/dealer/offers') return Promise.resolve([
+        { id: 201, request_id: 2, make_name: 'Maruti Suzuki', model_name: 'Swift', year: 2020, mileage: 41000, fuel: 'PETROL', transmission: 'MANUAL', color: 'Blue', reg_number: 'PB10SR2002', amount: 495000, listing_price: 560000, status: 'ACCEPTED', request_status: 'OPEN', customer_name: 'Meera Nair', customer_phone: '9876543204', customer_email: 'meera.nair@example.com' }
+      ]);
+      if (path === '/sell-requests/1/offers' && options?.method === 'POST') return Promise.resolve({ offerId: 202 });
+      if (path === '/offers/201/confirm' && options?.method === 'POST') return Promise.resolve({ carId: 59 });
+      return Promise.resolve([]);
+    });
+
+    render(<NotificationProvider><DealerPage user={{ role: 'DEALER' }} /></NotificationProvider>);
+    expect(await screen.findByText('Sale confirmation needed')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open sell requests' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Make offer' }));
+    fireEvent.change(screen.getByLabelText('Offer amount (₹)'), { target: { value: '1120000' } });
+    fireEvent.change(screen.getByLabelText('Proposed listing price (₹)'), { target: { value: '1230000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit offer' }));
+    await waitFor(() => expect(api).toHaveBeenCalledWith('/sell-requests/1/offers', {
+      method: 'POST',
+      body: JSON.stringify({ amount: 1120000, listingPrice: 1230000, message: '' })
+    }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review offers' }));
+    expect(await screen.findByText('Needs your confirmation')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm sale' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(api).toHaveBeenCalledWith('/offers/201/confirm', { method: 'POST' }));
+  });
 });

@@ -11,7 +11,19 @@ export async function api(path, options = {}) {
     }
   });
   const text = await response.text();
-  const data = text ? JSON.parse(text) : {};
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (response.status === 401 && token && !path.startsWith('/auth/login')) {
+    localStorage.removeItem('autohub_token');
+    localStorage.removeItem('autohub_user');
+    window.dispatchEvent(new CustomEvent('autohub:unauthorized'));
+  }
   if (!response.ok) throw new Error(data.error || 'Request failed');
   return data;
 }

@@ -190,7 +190,7 @@ CREATE TABLE wishlist (
 
 -- ---------------------------------------------------------------------
 -- 8. sell_request  (customer wants to sell a car to dealerships)
---    Carries everything needed to create a `car` row on acceptance.
+--    Carries everything needed to create a `car` row on confirmation.
 -- ---------------------------------------------------------------------
 CREATE TABLE sell_request (
     id            INT UNSIGNED   NOT NULL AUTO_INCREMENT,
@@ -203,7 +203,7 @@ CREATE TABLE sell_request (
     transmission  ENUM('MANUAL','AUTOMATIC') NOT NULL,
     color         VARCHAR(30)    NOT NULL,
     asking_price  DECIMAL(12,2)  NOT NULL,
-    status        ENUM('OPEN','ACCEPTED','CANCELLED','EXPIRED') NOT NULL DEFAULT 'OPEN',
+    status        ENUM('OPEN','ACCEPTED','COMPLETED','CANCELLED','EXPIRED') NOT NULL DEFAULT 'OPEN',
     created_at    TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT pk_sell_request PRIMARY KEY (id),
     CONSTRAINT chk_sr_year     CHECK (year >= 1990),
@@ -223,7 +223,8 @@ CREATE TABLE sell_request (
 -- ---------------------------------------------------------------------
 -- 9. offer  (dealership's response to a sell request)
 --    amount        = what the dealer will pay the customer
---    listing_price = price the car will be listed at once accepted
+--    listing_price = price the car will be listed at once confirmed
+--    accepted_flag enforces at most one active ACCEPTED offer per request.
 -- ---------------------------------------------------------------------
 CREATE TABLE offer (
     id             INT UNSIGNED   NOT NULL AUTO_INCREMENT,
@@ -232,10 +233,13 @@ CREATE TABLE offer (
     amount         DECIMAL(12,2)  NOT NULL,
     listing_price  DECIMAL(12,2)  NOT NULL,
     message        VARCHAR(500)   NULL,
-    status         ENUM('PENDING','ACCEPTED','DECLINED','WITHDRAWN') NOT NULL DEFAULT 'PENDING',
+    status         ENUM('PENDING','ACCEPTED','CONFIRMED','DECLINED','WITHDRAWN','CLOSED') NOT NULL DEFAULT 'PENDING',
     created_at     TIMESTAMP      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    accepted_flag  TINYINT GENERATED ALWAYS AS
+                   (CASE WHEN status = 'ACCEPTED' THEN 1 END) VIRTUAL,
     CONSTRAINT pk_offer PRIMARY KEY (id),
     CONSTRAINT uq_offer_request_dealership UNIQUE (request_id, dealership_id),
+    CONSTRAINT uq_offer_one_accepted       UNIQUE (request_id, accepted_flag),
     CONSTRAINT chk_offer_amount        CHECK (amount > 0),
     CONSTRAINT chk_offer_listing_price CHECK (listing_price > 0),
     INDEX idx_offer_dealership_id (dealership_id),

@@ -66,6 +66,8 @@ DROP PROCEDURE IF EXISTS sp_cancel_sell_request;
 DROP PROCEDURE IF EXISTS sp_submit_offer;
 DROP PROCEDURE IF EXISTS sp_withdraw_offer;
 DROP PROCEDURE IF EXISTS sp_accept_offer;
+DROP PROCEDURE IF EXISTS sp_cancel_offer_acceptance;
+DROP PROCEDURE IF EXISTS sp_confirm_offer;
 DROP PROCEDURE IF EXISTS sp_expire_old_requests;
 DROP PROCEDURE IF EXISTS sp_submit_enquiry;
 DROP PROCEDURE IF EXISTS sp_accept_enquiry;
@@ -567,16 +569,32 @@ BEGIN
     END IF;
 END$$
 
--- Offers only move forward: once an offer is no longer PENDING its status
--- is final (an accepted offer cannot later be withdrawn or declined).
+-- Offer status transitions:
+--   PENDING  -> ACCEPTED, DECLINED, WITHDRAWN, CLOSED
+--   ACCEPTED -> CONFIRMED, WITHDRAWN
+--   CONFIRMED, DECLINED, WITHDRAWN, CLOSED are terminal.
 CREATE TRIGGER trg_offer_before_update
 BEFORE UPDATE ON offer
 FOR EACH ROW
 BEGIN
-    IF OLD.status <> NEW.status AND OLD.status <> 'PENDING' THEN
-        SIGNAL SQLSTATE '45000'
-            SET MYSQL_ERRNO = 52004,
-                MESSAGE_TEXT = 'Only a pending offer can change status';
+    IF OLD.status <> NEW.status THEN
+        IF OLD.status = 'PENDING' THEN
+            IF NEW.status NOT IN ('ACCEPTED','DECLINED','WITHDRAWN','CLOSED') THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MYSQL_ERRNO = 52004,
+                        MESSAGE_TEXT = 'Invalid status transition from pending offer';
+            END IF;
+        ELSEIF OLD.status = 'ACCEPTED' THEN
+            IF NEW.status NOT IN ('CONFIRMED','WITHDRAWN') THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MYSQL_ERRNO = 52004,
+                        MESSAGE_TEXT = 'Accepted offer can only be confirmed or withdrawn';
+            END IF;
+        ELSE
+            SIGNAL SQLSTATE '45000'
+                SET MYSQL_ERRNO = 52004,
+                    MESSAGE_TEXT = 'Only a pending or accepted offer can change status';
+        END IF;
     END IF;
 END$$
 
@@ -1083,9 +1101,9 @@ BEGIN
                          CONCAT(p_reg_number, ' asking ', TRIM(TRAILING '.00' FROM p_asking_price)));
 END$$
 
--- A customer cancels their own OPEN request; its pending offers are
--- declined. One transaction, so there is never a cancelled request with
--- live offers.
+-- A customer cancels their own OPEN request; any accepted offer is
+-- withdrawn and pending offers are declined. One transaction, so there
+-- is never a cancelled request with live offers.
 CREATE PROCEDURE sp_cancel_sell_request(
     IN p_user_id    INT UNSIGNED,
     IN p_request_id INT UNSIGNED)
@@ -1116,6 +1134,8 @@ BEGIN
     END IF;
 
     UPDATE sell_request SET status = 'CANCELLED' WHERE id = p_request_id;
+    UPDATE offer SET status = 'WITHDRAWN'
+     WHERE request_id = p_request_id AND status = 'ACCEPTED';
     UPDATE offer SET status = 'DECLINED'
      WHERE request_id = p_request_id AND status = 'PENDING';
     SET v_declined = ROW_COUNT();
@@ -1127,7 +1147,7 @@ END$$
 
 -- UC7. A dealership offers to buy a customer's car. It states what it
 -- will pay (amount) and the price it will list the car at once the
--- offer is accepted (listing_price). The BEFORE INSERT trigger checks the
+-- sale is confirmed (listing_price). The BEFORE INSERT trigger checks the
 -- request is open; the UNIQUE key allows one offer per dealership per
 -- request (a withdrawn offer still counts, so it cannot be repeated).
 CREATE PROCEDURE sp_submit_offer(
@@ -1163,54 +1183,186 @@ BEGIN
                                 ' on request ', p_request_id));
 END$$
 
--- A dealer withdraws their own PENDING offer.
+-- A dealer withdraws their own PENDING or ACCEPTED offer (backing out
+-- before sale confirmation). The request stays OPEN and other pending
+-- offers stay PENDING.
 CREATE PROCEDURE sp_withdraw_offer(
     IN p_user_id  INT UNSIGNED,
     IN p_offer_id INT UNSIGNED)
 BEGIN
     DECLARE v_dealership   INT UNSIGNED;
+    DECLARE v_request_id   INT UNSIGNED DEFAULT NULL;
+    DECLARE v_req_status   VARCHAR(10)  DEFAULT NULL;
     DECLARE v_offer_dealer INT UNSIGNED DEFAULT NULL;
     DECLARE v_status       VARCHAR(10)  DEFAULT NULL;
 
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
     CALL sp_require_active_dealer(p_user_id, v_dealership);
 
-    SELECT dealership_id, status INTO v_offer_dealer, v_status
-      FROM offer WHERE id = p_offer_id;
-
-    IF v_offer_dealer IS NULL THEN
+    SELECT request_id INTO v_request_id FROM offer WHERE id = p_offer_id;
+    IF v_request_id IS NULL THEN
         CALL sp_raise(52002, 'Offer not found');
-    ELSEIF v_offer_dealer <> v_dealership THEN
-        CALL sp_raise(52003, 'This is not your dealership''s offer');
-    ELSEIF v_status <> 'PENDING' THEN
-        CALL sp_raise(52004, 'Only pending offers can be withdrawn');
     END IF;
 
-    UPDATE offer SET status = 'WITHDRAWN' WHERE id = p_offer_id AND status = 'PENDING';
+    START TRANSACTION;
 
-    CALL sp_log_activity(p_user_id, 'OFFER', p_offer_id, 'OFFER_WITHDRAWN', 'Offer withdrawn by dealer');
+    SELECT status INTO v_req_status
+      FROM sell_request WHERE id = v_request_id FOR UPDATE;
+
+    SELECT dealership_id, status INTO v_offer_dealer, v_status
+      FROM offer WHERE id = p_offer_id FOR UPDATE;
+
+    IF v_offer_dealer <> v_dealership THEN
+        CALL sp_raise(52003, 'This is not your dealership''s offer');
+    ELSEIF v_req_status <> 'OPEN' THEN
+        CALL sp_raise(52004, 'This sell request is already closed');
+    ELSEIF v_status NOT IN ('PENDING','ACCEPTED') THEN
+        CALL sp_raise(52004, 'Only pending or accepted offers can be withdrawn');
+    END IF;
+
+    UPDATE offer SET status = 'WITHDRAWN' WHERE id = p_offer_id;
+
+    CALL sp_log_activity(p_user_id, 'OFFER', p_offer_id, 'OFFER_WITHDRAWN',
+                         CASE WHEN v_status = 'ACCEPTED'
+                              THEN CONCAT('Accepted offer withdrawn by dealer on request ', v_request_id)
+                              ELSE 'Offer withdrawn by dealer' END);
+    COMMIT;
 END$$
 
--- UC8. A customer accepts an offer. ONE transaction does all of this or
--- none of it:
---   * accept the chosen offer
---   * decline every other pending offer on the request (a CURSOR loops
---     over them and logs each one)
---   * close the request
---   * add the car to the winning dealership's inventory, listed at the
---     dealer's listing price
--- The request row is locked first (SELECT ... FOR UPDATE) so two
--- simultaneous accepts cannot both win. Any error rolls everything back.
+-- UC8 (Step 3). A customer accepts one pending offer.
+-- Only marks that offer as ACCEPTED; other offers stay PENDING and the
+-- sell request stays OPEN. Only one active acceptance is allowed at a
+-- time (enforced via FOR UPDATE check and uq_offer_one_accepted).
 CREATE PROCEDURE sp_accept_offer(
+    IN p_user_id  INT UNSIGNED,
+    IN p_offer_id INT UNSIGNED)
+BEGIN
+    DECLARE v_request_id   INT UNSIGNED DEFAULT NULL;
+    DECLARE v_offer_dealer INT UNSIGNED DEFAULT NULL;
+    DECLARE v_offer_status VARCHAR(10)  DEFAULT NULL;
+    DECLARE v_req_customer INT UNSIGNED DEFAULT NULL;
+    DECLARE v_req_status   VARCHAR(10)  DEFAULT NULL;
+
+    DECLARE EXIT HANDLER FOR 1062
+    BEGIN
+        ROLLBACK;
+        CALL sp_raise(52004, 'Another offer is already accepted and awaiting dealer confirmation');
+    END;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    CALL sp_require_role(p_user_id, 'CUSTOMER');
+
+    SELECT request_id INTO v_request_id FROM offer WHERE id = p_offer_id;
+    IF v_request_id IS NULL THEN
+        CALL sp_raise(52002, 'Offer not found');
+    END IF;
+
+    START TRANSACTION;
+
+    SELECT customer_id, status
+      INTO v_req_customer, v_req_status
+      FROM sell_request WHERE id = v_request_id FOR UPDATE;
+
+    SELECT dealership_id, status
+      INTO v_offer_dealer, v_offer_status
+      FROM offer WHERE id = p_offer_id FOR UPDATE;
+
+    IF v_req_customer <> p_user_id THEN
+        CALL sp_raise(52003, 'This is not your sell request');
+    ELSEIF v_req_status <> 'OPEN' THEN
+        CALL sp_raise(52004, 'This sell request is already closed');
+    ELSEIF v_offer_status <> 'PENDING' THEN
+        CALL sp_raise(52004, 'This offer is no longer pending');
+    ELSEIF fn_dealership_is_active(v_offer_dealer) = 0 THEN
+        CALL sp_raise(52004, 'This dealership is currently suspended');
+    ELSEIF EXISTS (SELECT 1 FROM offer
+                    WHERE request_id = v_request_id AND status = 'ACCEPTED') THEN
+        CALL sp_raise(52004, 'Another offer is already accepted and awaiting dealer confirmation');
+    END IF;
+
+    UPDATE offer SET status = 'ACCEPTED' WHERE id = p_offer_id;
+
+    CALL sp_log_activity(p_user_id, 'OFFER', p_offer_id, 'OFFER_ACCEPTED',
+                         CONCAT('Request ', v_request_id, ' accepted offer ', p_offer_id,
+                                '; awaiting dealer confirmation'));
+    COMMIT;
+END$$
+
+-- Customer backs out of an active acceptance before the dealer confirms.
+-- Marks the accepted offer WITHDRAWN; the request stays OPEN and other
+-- pending offers remain available for the customer to accept.
+CREATE PROCEDURE sp_cancel_offer_acceptance(
+    IN p_user_id  INT UNSIGNED,
+    IN p_offer_id INT UNSIGNED)
+BEGIN
+    DECLARE v_request_id   INT UNSIGNED DEFAULT NULL;
+    DECLARE v_req_customer INT UNSIGNED DEFAULT NULL;
+    DECLARE v_req_status   VARCHAR(10)  DEFAULT NULL;
+    DECLARE v_offer_status VARCHAR(10)  DEFAULT NULL;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    CALL sp_require_role(p_user_id, 'CUSTOMER');
+
+    SELECT request_id INTO v_request_id FROM offer WHERE id = p_offer_id;
+    IF v_request_id IS NULL THEN
+        CALL sp_raise(52002, 'Offer not found');
+    END IF;
+
+    START TRANSACTION;
+
+    SELECT customer_id, status
+      INTO v_req_customer, v_req_status
+      FROM sell_request WHERE id = v_request_id FOR UPDATE;
+
+    SELECT status
+      INTO v_offer_status
+      FROM offer WHERE id = p_offer_id FOR UPDATE;
+
+    IF v_req_customer <> p_user_id THEN
+        CALL sp_raise(52003, 'This is not your sell request');
+    ELSEIF v_req_status <> 'OPEN' THEN
+        CALL sp_raise(52004, 'This sell request is already closed');
+    ELSEIF v_offer_status <> 'ACCEPTED' THEN
+        CALL sp_raise(52004, 'Only an accepted offer can have its acceptance cancelled');
+    END IF;
+
+    UPDATE offer SET status = 'WITHDRAWN' WHERE id = p_offer_id;
+
+    CALL sp_log_activity(p_user_id, 'OFFER', p_offer_id, 'OFFER_WITHDRAWN',
+                         CONCAT('Acceptance cancelled by customer on request ', v_request_id));
+    COMMIT;
+END$$
+
+-- Step 5. The accepted dealer confirms the sale. ONE transaction:
+--   * mark the accepted offer CONFIRMED
+--   * close all other pending offers on the request (CLOSED)
+--   * close the sell request as COMPLETED
+--   * add the car to the confirming dealership's inventory (AVAILABLE)
+CREATE PROCEDURE sp_confirm_offer(
     IN  p_user_id  INT UNSIGNED,
     IN  p_offer_id INT UNSIGNED,
     OUT p_car_id   INT UNSIGNED)
 BEGIN
+    DECLARE v_dealership    INT UNSIGNED;
     DECLARE v_request_id    INT UNSIGNED DEFAULT NULL;
     DECLARE v_offer_dealer  INT UNSIGNED DEFAULT NULL;
     DECLARE v_offer_status  VARCHAR(10)  DEFAULT NULL;
     DECLARE v_listing_price DECIMAL(12,2);
-    DECLARE v_amount        DECIMAL(12,2);
-    DECLARE v_req_customer  INT UNSIGNED DEFAULT NULL;
     DECLARE v_req_status    VARCHAR(10)  DEFAULT NULL;
     DECLARE v_model         INT UNSIGNED;
     DECLARE v_reg           VARCHAR(12);
@@ -1221,19 +1373,18 @@ BEGIN
     DECLARE v_color         VARCHAR(30);
     DECLARE v_config_id     INT UNSIGNED;
     DECLARE v_other_id      INT UNSIGNED;
-    DECLARE v_declined      INT DEFAULT 0;
+    DECLARE v_closed        INT DEFAULT 0;
     DECLARE v_done          INT DEFAULT 0;
 
     DECLARE cur_other CURSOR FOR
         SELECT id FROM offer
          WHERE request_id = v_request_id
            AND id <> p_offer_id
-           AND status = 'PENDING';
+           AND status = 'PENDING'
+           FOR UPDATE;
 
     DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
 
-    -- The car's registration number is unique, so a plate that already
-    -- exists in car makes the INSERT fail with 1062.
     DECLARE EXIT HANDLER FOR 1062
     BEGIN
         ROLLBACK;
@@ -1246,10 +1397,8 @@ BEGIN
         RESIGNAL;
     END;
 
-    CALL sp_require_role(p_user_id, 'CUSTOMER');
+    CALL sp_require_active_dealer(p_user_id, v_dealership);
 
-    -- Find the request without locking, then lock it before the offer so
-    -- that concurrent accepts always lock in the same order.
     SELECT request_id INTO v_request_id FROM offer WHERE id = p_offer_id;
     IF v_request_id IS NULL THEN
         CALL sp_raise(52002, 'Offer not found');
@@ -1257,67 +1406,69 @@ BEGIN
 
     START TRANSACTION;
 
-    SELECT customer_id, status, model_id, reg_number, year, mileage,
+    SELECT status, model_id, reg_number, year, mileage,
            fuel, transmission, color
-      INTO v_req_customer, v_req_status, v_model, v_reg, v_year, v_mileage,
+      INTO v_req_status, v_model, v_reg, v_year, v_mileage,
            v_fuel, v_transmission, v_color
       FROM sell_request WHERE id = v_request_id FOR UPDATE;
 
-    SELECT dealership_id, status, listing_price, amount
-      INTO v_offer_dealer, v_offer_status, v_listing_price, v_amount
+    SELECT dealership_id, status, listing_price
+      INTO v_offer_dealer, v_offer_status, v_listing_price
       FROM offer WHERE id = p_offer_id FOR UPDATE;
 
-    IF v_req_customer <> p_user_id THEN
-        CALL sp_raise(52003, 'This is not your sell request');
+    IF v_offer_dealer <> v_dealership THEN
+        CALL sp_raise(52003, 'This is not your dealership''s offer');
     ELSEIF v_req_status <> 'OPEN' THEN
         CALL sp_raise(52004, 'This sell request is already closed');
-    ELSEIF v_offer_status <> 'PENDING' THEN
-        CALL sp_raise(52004, 'This offer is no longer pending');
-    ELSEIF fn_dealership_is_active(v_offer_dealer) = 0 THEN
-        CALL sp_raise(52004, 'This dealership is currently suspended');
+    ELSEIF v_offer_status <> 'ACCEPTED' THEN
+        CALL sp_raise(52004, 'Only an accepted offer can be confirmed');
+    ELSEIF EXISTS (SELECT 1 FROM car WHERE reg_number = v_reg) THEN
+        CALL sp_raise(52004, 'A car with this registration number already exists on AutoHub');
     END IF;
 
-    UPDATE offer SET status = 'ACCEPTED' WHERE id = p_offer_id;
+    UPDATE offer SET status = 'CONFIRMED' WHERE id = p_offer_id;
 
-    -- Decline all the other pending offers, one by one.
     SET v_done = 0;
     OPEN cur_other;
-    decline_loop: LOOP
+    close_loop: LOOP
         FETCH cur_other INTO v_other_id;
         IF v_done = 1 THEN
-            LEAVE decline_loop;
+            LEAVE close_loop;
         END IF;
 
-        UPDATE offer SET status = 'DECLINED' WHERE id = v_other_id;
-        CALL sp_log_activity(p_user_id, 'OFFER', v_other_id, 'OFFER_DECLINED',
-                             CONCAT('Declined automatically: offer ', p_offer_id, ' was accepted'));
-        SET v_declined = v_declined + 1;
-    END LOOP decline_loop;
+        UPDATE offer SET status = 'CLOSED' WHERE id = v_other_id;
+        CALL sp_log_activity(p_user_id, 'OFFER', v_other_id, 'OFFER_CLOSED',
+                             CONCAT('Closed automatically: offer ', p_offer_id, ' was confirmed'));
+        SET v_closed = v_closed + 1;
+    END LOOP close_loop;
     CLOSE cur_other;
 
-    UPDATE sell_request SET status = 'ACCEPTED' WHERE id = v_request_id;
+    UPDATE sell_request SET status = 'COMPLETED' WHERE id = v_request_id;
 
     CALL sp_resolve_car_configuration(v_model, v_year, v_fuel,
                                       v_transmission, v_color, v_config_id);
 
     INSERT INTO car (reg_number, dealership_id, configuration_id, mileage, price,
                      status, description)
-    VALUES (v_reg, v_offer_dealer, v_config_id, v_mileage, v_listing_price,
+    VALUES (v_reg, v_dealership, v_config_id, v_mileage, v_listing_price,
             'AVAILABLE', 'Acquired through AutoHub sell request.');
     SET p_car_id = LAST_INSERT_ID();
 
-    CALL sp_log_activity(p_user_id, 'OFFER', p_offer_id, 'OFFER_ACCEPTED',
-                         CONCAT('Request ', v_request_id, ' accepted offer ', p_offer_id, '; ',
-                                v_declined, ' others declined'));
+    CALL sp_log_activity(p_user_id, 'OFFER', p_offer_id, 'OFFER_CONFIRMED',
+                         CONCAT('Request ', v_request_id, ' confirmed offer ', p_offer_id, '; ',
+                                v_closed, ' others closed'));
+    CALL sp_log_activity(p_user_id, 'SELL_REQUEST', v_request_id, 'SELL_REQUEST_COMPLETED',
+                         CONCAT('Completed with offer ', p_offer_id));
     CALL sp_log_activity(p_user_id, 'CAR', p_car_id, 'CAR_ADDED',
                          CONCAT(v_reg, ' acquired and listed at ',
                                 TRIM(TRAILING '.00' FROM v_listing_price)));
     COMMIT;
 END$$
 
--- UC11. Expire OPEN requests older than p_days days and decline their
--- pending offers. A WHILE loop picks the oldest expired request each
--- pass until none are left. Returns how many were expired.
+-- UC11. Expire OPEN requests older than p_days days, withdraw any
+-- accepted offer on them, and decline their pending offers. A WHILE loop
+-- picks the oldest expired request each pass until none are left.
+-- Returns how many were expired.
 CREATE PROCEDURE sp_expire_old_requests(
     IN  p_user_id       INT UNSIGNED,
     IN  p_days          INT,
@@ -1349,6 +1500,8 @@ BEGIN
 
     WHILE v_request_id IS NOT NULL DO
         UPDATE sell_request SET status = 'EXPIRED' WHERE id = v_request_id;
+        UPDATE offer SET status = 'WITHDRAWN'
+         WHERE request_id = v_request_id AND status = 'ACCEPTED';
         UPDATE offer SET status = 'DECLINED'
          WHERE request_id = v_request_id AND status = 'PENDING';
         SET v_declined = ROW_COUNT();
@@ -2364,11 +2517,12 @@ END$$
 -- UC10. Suspend a dealership. ONE transaction:
 --   * set the dealership to SUSPENDED (its cars vanish from the public
 --     view, its dealers are blocked, and customers cannot newly reserve)
---   * withdraw each of its PENDING offers (a CURSOR with a REPEAT loop)
+--   * withdraw each of its PENDING offers and any active ACCEPTED offers
+--     on OPEN sell requests (a CURSOR with a REPEAT loop)
 --   * decline its PENDING enquiries
 --   * revoke its ACTIVE eligibilities (after settling any already-overdue
 --     eligibilities on its cars)
--- Accepted offers, ACCEPTED enquiries, ACTIVE reservations and sold cars
+-- Confirmed sales, ACCEPTED enquiries, ACTIVE reservations and sold cars
 -- are left alone (ACCEPTED enquiries and ACTIVE reservations run out on
 -- their own timers). Java also removes the dealership's login sessions.
 CREATE PROCEDURE sp_suspend_dealership(
@@ -2378,16 +2532,21 @@ CREATE PROCEDURE sp_suspend_dealership(
     OUT p_enquiries_declined    INT,
     OUT p_eligibilities_revoked INT)
 BEGIN
-    DECLARE v_status   VARCHAR(10)  DEFAULT NULL;
-    DECLARE v_name     VARCHAR(100) DEFAULT NULL;
-    DECLARE v_offer_id INT UNSIGNED;
-    DECLARE v_enq_id   INT UNSIGNED;
-    DECLARE v_car_id   INT UNSIGNED;
-    DECLARE v_done     INT DEFAULT 0;
+    DECLARE v_status       VARCHAR(10)  DEFAULT NULL;
+    DECLARE v_name         VARCHAR(100) DEFAULT NULL;
+    DECLARE v_offer_id     INT UNSIGNED;
+    DECLARE v_offer_status VARCHAR(10);
+    DECLARE v_enq_id       INT UNSIGNED;
+    DECLARE v_car_id       INT UNSIGNED;
+    DECLARE v_done         INT DEFAULT 0;
 
     DECLARE cur_offers CURSOR FOR
-        SELECT id FROM offer
-         WHERE dealership_id = p_dealership_id AND status = 'PENDING';
+        SELECT o.id, o.status
+          FROM offer o
+          JOIN sell_request r ON r.id = o.request_id
+         WHERE o.dealership_id = p_dealership_id
+           AND (o.status = 'PENDING' OR (o.status = 'ACCEPTED' AND r.status = 'OPEN'))
+           FOR UPDATE;
 
     DECLARE cur_pending_enq CURSOR FOR
         SELECT e.id, e.car_id
@@ -2426,16 +2585,18 @@ BEGIN
 
     UPDATE dealership SET status = 'SUSPENDED' WHERE id = p_dealership_id;
 
-    -- Withdraw PENDING offers
+    -- Withdraw PENDING offers and active ACCEPTED offers
     SET p_offers_withdrawn = 0;
     SET v_done = 0;
     OPEN cur_offers;
     REPEAT
-        FETCH cur_offers INTO v_offer_id;
+        FETCH cur_offers INTO v_offer_id, v_offer_status;
         IF v_done = 0 THEN
             UPDATE offer SET status = 'WITHDRAWN' WHERE id = v_offer_id;
             CALL sp_log_activity(p_user_id, 'OFFER', v_offer_id, 'OFFER_WITHDRAWN',
-                                 CONCAT('Withdrawn: ', v_name, ' was suspended'));
+                                 CASE WHEN v_offer_status = 'ACCEPTED'
+                                      THEN CONCAT('Accepted offer lapsed: ', v_name, ' was suspended')
+                                      ELSE CONCAT('Withdrawn: ', v_name, ' was suspended') END);
             SET p_offers_withdrawn = p_offers_withdrawn + 1;
         END IF;
     UNTIL v_done = 1 END REPEAT;

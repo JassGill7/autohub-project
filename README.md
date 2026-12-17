@@ -28,6 +28,19 @@ Full-stack used-car marketplace built from the provided MySQL schema, procedures
    ```
    Vite serves the UI at `http://localhost:5173`.
 
+### Updating an existing database
+
+If browsing configuration cars reports that the procedure call has 7 parameters
+but the database procedure has 6, refresh the stored procedures from the repository
+root:
+
+```powershell
+cmd /c "mysql -u root -p autohub < database\procedures.sql"
+```
+
+This re-runnable script recreates database routines, views, and triggers. Do not
+rerun `schema.sql` or `seed.sql` just to resolve a procedure-parameter mismatch.
+
 ## Backend structure
 
 - `Main` and `HttpServer` start the HTTP server; `api.ApiHandler` handles API routes, authentication checks and HTTP responses.
